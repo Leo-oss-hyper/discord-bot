@@ -1,193 +1,174 @@
-import base64
 import os
-import subprocess
-import tempfile
+import asyncio
+import logging
+from datetime import datetime
+
 import discord
-from discord.ext import commands
-from flask import Flask
-from google import genai
-import httpx
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
 
-# ==================== CẤU HÌNH KHỞI TẠO ====================
-app = Flask(__name__)
+load_dotenv()
 
-
-@app.route("/")
-def home():
-  return "Bot is running 24/7!"
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
+log = logging.getLogger("afk-bot")
 
 
-# Khởi tạo Gemini Client (Dùng key từ biến môi trường)
-gemini_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+def require_env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return value
 
-# Cấu hình Discord Bot Intents
+
+TOKEN = require_env("DISCORD_TOKEN")
+GUILD_ID = int(require_env("GUILD_ID"))
+VOICE_CHANNEL_ID = int(require_env("VOICE_CHANNEL_ID"))
+PREFIX = os.environ.get("PREFIX", "!")
+RENDER_PING_URL = os.environ.get("RENDER_PING_URL")
+PING_INTERVAL_MINUTES = float(os.environ.get("PING_INTERVAL_MINUTES", "5"))
+RECONNECT_DELAY_SECONDS = int(os.environ.get("RECONNECT_DELAY_SECONDS", "5"))
+MAX_RECONNECT_ATTEMPTS = int(os.environ.get("MAX_RECONNECT_ATTEMPTS", "10"))
+
 intents = discord.Intents.default()
-intents.message_content = True
+intents.guilds = True
 intents.voice_states = True
+intents.message_content = True  # required for prefix commands
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix=PREFIX, intents=intents)
 
-# ID kênh được phép dùng AI (Cố định dạng chuỗi để so sánh chính xác tuyệt đối)
-ALLOWED_CHANNEL_ID = "1549094816678420580"
+reconnect_attempts = 0
+manual_disconnect = False
 
 
-# ==================== SỰ KIỆN KHI BOT SẴN SÀNG ====================
+async def join_voice_channel(channel_id: int | None = None) -> discord.VoiceClient:
+    global reconnect_attempts, manual_disconnect
+
+    target_channel_id = channel_id or VOICE_CHANNEL_ID
+    guild = bot.get_guild(GUILD_ID)
+    if guild is None:
+        raise RuntimeError(f"Bot is not in guild {GUILD_ID}, or guild not cached yet")
+
+    channel = guild.get_channel(target_channel_id)
+    if channel is None or not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+        raise RuntimeError(f"Channel {target_channel_id} is not a valid voice channel")
+
+    existing = guild.voice_client
+    if existing is not None and existing.is_connected():
+        if existing.channel.id != channel.id:
+            await existing.move_to(channel)
+        manual_disconnect = False
+        reconnect_attempts = 0
+        log.info(f"Moved to voice channel {channel.name} ({channel.id})")
+        return existing
+
+    voice_client = await channel.connect(reconnect=True, self_deaf=True)
+    manual_disconnect = False
+    reconnect_attempts = 0
+    log.info(f"Joined voice channel {channel.name} ({channel.id})")
+    return voice_client
+
+
+async def leave_voice_channel():
+    global manual_disconnect
+    manual_disconnect = True
+    guild = bot.get_guild(GUILD_ID)
+    if guild is not None and guild.voice_client is not None:
+        await guild.voice_client.disconnect(force=True)
+        log.info("Left voice channel (manual disconnect)")
+
+
+async def ensure_connected_loop():
+    """Background watchdog: if the bot falls out of voice unexpectedly, rejoin."""
+    global reconnect_attempts
+
+    while True:
+        await asyncio.sleep(10)
+        if manual_disconnect:
+            continue
+
+        guild = bot.get_guild(GUILD_ID)
+        if guild is None:
+            continue
+
+        vc = guild.voice_client
+        if vc is not None and vc.is_connected():
+            reconnect_attempts = 0
+            continue
+
+        if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS:
+            log.error(f"Giving up after {reconnect_attempts} reconnect attempts")
+            continue
+
+        reconnect_attempts += 1
+        log.warning(
+            f"Voice not connected, reconnect attempt {reconnect_attempts}/{MAX_RECONNECT_ATTEMPTS}"
+        )
+        try:
+            await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+            await join_voice_channel()
+        except Exception as exc:
+            log.error(f"Reconnect attempt failed: {exc}")
+
+
+@tasks.loop(minutes=PING_INTERVAL_MINUTES)
+async def render_ping_task():
+    if not RENDER_PING_URL:
+        return
+    try:
+        import aiohttp
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get(RENDER_PING_URL, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                log.info(f"Render ping {resp.status} at {datetime.utcnow().isoformat()}")
+    except Exception as exc:
+        log.error(f"Render ping failed: {exc}")
+
+
 @bot.event
 async def on_ready():
-  print(f"Logged in as {bot.user.name} (ID: {bot.user.id})")
-  print("Bot is ready and connected to Discord!")
+    log.info(f"Logged in as {bot.user} ({bot.user.id})")
 
+    if RENDER_PING_URL and not render_ping_task.is_running():
+        render_ping_task.start()
 
-# ==================== LỆNH KẾT NỐI VOICE (!afk voice) ====================
-@bot.command(name="afk")
-async def afk_voice(ctx, mode: str = None):
-  if mode == "voice":
-    if ctx.author.voice:
-      channel = ctx.author.voice.channel
-      if ctx.voice_client is not None:
-        await ctx.voice_client.move_to(channel)
-      else:
-        try:
-          await channel.connect()
-        except Exception as e:
-          await ctx.send(f"❌ Có lỗi khi kết nối voice: {e}")
-          return
-      await ctx.send(
-          f"🎙️ Đã vào phòng voice **{channel.name}** và sẵn sàng hỗ trợ anh!"
-      )
-    else:
-      await ctx.send("⚠️ Anh phải vào một phòng Voice trước đã nhé!")
-  else:
-    await ctx.send("💡 Cú pháp đúng: `!afk voice`")
+    if not ensure_connected_loop_task.done():
+        pass  # started below, guard against double-start on reconnects
 
-
-# ==================== LỆNH LÀM SẠCH KÊNH (!clean) ====================
-@bot.command(name="clean")
-async def clean_chat(ctx, limit: int = 5):
-  await ctx.message.delete()
-  deleted = await ctx.channel.purge(limit=limit)
-  await ctx.send(
-      f"🧹 Đã dọn dẹp {len(deleted)} tin nhắn gần nhất!", delete_after=3
-  )
-
-
-# ==================== LỆNH AI CHÍNH (!ai) ====================
-@bot.command(name="ai")
-async def ai_chat(ctx, *, prompt: str = None):
-  # KIỂM TRA KÊNH: Nếu gõ ngoài kênh được chỉ định thì chặn ngay lập tức
-  if str(ctx.channel.id) != ALLOWED_CHANNEL_ID:
-    await ctx.send(
-        f"⚠️ Bot chỉ trả lời lệnh `!ai` trong kênh <#{ALLOWED_CHANNEL_ID}> thôi"
-        " anh nhé!",
-        delete_after=5,
-    )
-    return
-
-  if not prompt and not ctx.message.attachments:
-    await ctx.send("💡 Vui lòng nhập nội dung hoặc gửi kèm hình ảnh cần hỏi!")
-    return
-
-  async with ctx.typing():
     try:
-      contents = []
-      image_temp_path = None
-
-      # Xử lý hình ảnh nếu có gửi kèm
-      if ctx.message.attachments:
-        attachment = ctx.message.attachments[0]
-        if attachment.content_type and attachment.content_type.startswith(
-            "image"
-        ):
-          image_temp_path = tempfile.NamedTemporaryFile(
-              delete=False, suffix=".png"
-          ).name
-          await attachment.save(image_temp_path)
-
-          with open(image_temp_path, "rb") as f:
-            image_bytes = f.read()
-
-          contents.append(
-              genai.types.Part.from_bytes(
-                  data=image_bytes, mime_type=attachment.content_type
-              )
-          )
-
-      if prompt:
-        contents.append(prompt)
-      else:
-        contents.append(
-            "Hãy phân tích hình ảnh này và đưa ra câu trả lời chi tiết bằng"
-            " tiếng Việt."
-        )
-
-      # Gọi Gemini API với model chuẩn mới nhất
-      response = gemini_client.models.generate_content(
-          model="gemini-3.6-flash", contents=contents
-      )
-
-      ai_reply = response.text
-
-      # Xóa file ảnh tạm nếu có
-      if image_temp_path and os.path.exists(image_temp_path):
-        os.remove(image_temp_path)
-
-      # Gửi câu trả lời lên chat
-      if len(ai_reply) > 2000:
-        chunks = [ai_reply[i : i + 1900] for i in range(0, len(ai_reply), 1900)]
-        for chunk in chunks:
-          await ctx.send(chunk)
-      else:
-        await ctx.send(ai_reply)
-
-      # Đọc voice nếu bot đang ở trong phòng voice
-      if ctx.voice_client and ctx.voice_client.is_connected():
-        speech_text = (
-            ai_reply[:300] + "..." if len(ai_reply) > 300 else ai_reply
-        )
-        speech_text = (
-            speech_text.replace("*", "")
-            .replace("#", "")
-            .replace("`", "")
-            .replace("-", "")
-        )
-
-        audio_path = tempfile.NamedTemporaryFile(
-            delete=False, suffix=".mp3"
-        ).name
-
-        tts_cmd = f'edge-tts --voice vi-VN-HoaiMyNeural --text="{speech_text}" --write-media "{audio_path}"'
-        subprocess.run(tts_cmd, shell=True, check=True)
-
-        if os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
-          if ctx.voice_client.is_playing():
-            ctx.voice_client.stop()
-
-          ctx.voice_client.play(
-              discord.FFmpegPCMAudio(audio_path),
-              after=lambda e: os.remove(audio_path)
-              if os.path.exists(audio_path)
-              else None,
-          )
-
-    except Exception as e:
-      await ctx.send(f"❌ Đã xảy ra lỗi khi xử lý yêu cầu: `{e}`")
+        await join_voice_channel()
+    except Exception as exc:
+        log.error(f"Initial voice join failed: {exc}")
 
 
-# ==================== CHẠY ỨNG DỤNG ====================
-if __name__ == "__main__":
-  import threading
+@bot.command(name="afk")
+async def afk_cmd(ctx: commands.Context, sub: str = None):
+    if sub != "voice":
+        await ctx.reply(f"Dùng: `{PREFIX}afk voice`")
+        return
+    try:
+        await join_voice_channel()
+        await ctx.reply("Đã vào voice.")
+    except Exception as exc:
+        log.error(f"Join via command failed: {exc}")
+        await ctx.reply(f"Lỗi khi vào voice: {exc}")
 
 
-  def run_flask():
-    app.run(host="0.0.0.0", port=10000)
+@bot.command(name="leave")
+async def leave_cmd(ctx: commands.Context, sub: str = None):
+    if sub != "voice":
+        await ctx.reply(f"Dùng: `{PREFIX}leave voice`")
+        return
+    await leave_voice_channel()
+    await ctx.reply("Đã rời voice.")
 
 
-  t = threading.Thread(target=run_flask)
-  t.daemon = True
-  t.start()
+ensure_connected_loop_task: asyncio.Task | None = None
 
-  TOKEN = os.environ.get("DISCORD_TOKEN")
-  if TOKEN:
-    bot.run(TOKEN)
-  else:
-    print("ERROR: DISCORD_TOKEN not found in environment variables!")
+
+@bot.event
+async def setup_hook():
+    global ensure_connected_loop_task
+    ensure_connected_loop_task = bot.loop.create_task(ensure_connected_loop())
+
+
+bot.run(TOKEN)
