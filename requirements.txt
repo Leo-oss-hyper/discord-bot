@@ -1,7 +1,2 @@
-discord.py
-Flask
-openai
-httpx
-edge-tts
-google-genai
-PyNaCl==1.5.0 --only-binary=:all:
+discord.py[voice]==2.4.0
+python-dotenv==1.0.1
