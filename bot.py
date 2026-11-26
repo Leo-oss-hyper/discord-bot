@@ -38,6 +38,7 @@ bot = commands.Bot(command_prefix=PREFIX, intents=intents)
 
 reconnect_attempts = 0
 manual_disconnect = False
+ensure_connected_loop_task: asyncio.Task | None = None
 
 
 async def join_voice_channel(channel_id: int | None = None) -> discord.VoiceClient:
@@ -125,14 +126,17 @@ async def render_ping_task():
 
 
 @bot.event
+async def setup_hook():
+    global ensure_connected_loop_task
+    ensure_connected_loop_task = bot.loop.create_task(ensure_connected_loop())
+
+
+@bot.event
 async def on_ready():
     log.info(f"Logged in as {bot.user} ({bot.user.id})")
 
     if RENDER_PING_URL and not render_ping_task.is_running():
         render_ping_task.start()
-
-    if not ensure_connected_loop_task.done():
-        pass  # started below, guard against double-start on reconnects
 
     try:
         await join_voice_channel()
@@ -160,15 +164,6 @@ async def leave_cmd(ctx: commands.Context, sub: str = None):
         return
     await leave_voice_channel()
     await ctx.reply("Đã rời voice.")
-
-
-ensure_connected_loop_task: asyncio.Task | None = None
-
-
-@bot.event
-async def setup_hook():
-    global ensure_connected_loop_task
-    ensure_connected_loop_task = bot.loop.create_task(ensure_connected_loop())
 
 
 bot.run(TOKEN)
